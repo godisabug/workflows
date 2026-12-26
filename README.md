@@ -88,8 +88,11 @@ runner 以临时节点加入，不接受 tailnet DNS，任务结束后退出。�
 | `effort` | `high` | 推理强度：none / minimal / low / medium / high / xhigh；传空字符串用模型默认（可能是 none，审查质量差） |
 | `language` | 简体中文 | 审查内容的语言 |
 | `max-priority` | 2 | 发出 P0 到该优先级的问题 |
+| `prefer-native-review` | false | 已启用 Codex GitHub 应用自动审查的仓库可设为 true，避免同一提交再调用模型 |
 | `review-bots` | false | 也审查机器人 PR；Dependabot 触发的运行读的是 Dependabot secrets，还要在那里再配一份 key |
 | `extra-instructions` | 空 | 追加给本仓库的审查要求 |
+
+开启 `prefer-native-review` 后，首次运行会给应用 12 秒登记审查。只认 Codex 应用自身的 v1 摘要和同一提交的完整 SHA。应用已完成或最近 15 分钟内仍在运行时跳过重复审查。应用启动较晚、摘要格式改变或报错时，共享工作流仍可独立审查。应用接手后如果失败，可在失败状态写回后重跑原工作流。跳过只说明这次未调用共享模型，不代表审查通过。
 
 更长期的规则建议写进仓库的 `AGENTS.md`，Codex 会自动读取。
 

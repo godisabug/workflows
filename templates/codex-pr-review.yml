@@ -24,5 +24,6 @@ jobs:
     #   model: gpt-6.2-sol   # default
     #   effort: high         # default
     #   max-priority: 2
+    #   prefer-native-review: true  # if the Codex app already auto-reviews PRs
     #   extra-instructions: |
     #     Parsers must never panic on malformed input files.

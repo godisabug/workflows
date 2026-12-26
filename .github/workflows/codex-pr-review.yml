@@ -21,6 +21,10 @@ on:
         description: Post findings up to this priority (0 = most severe, 3 = minor).
         type: number
         default: 2
+      prefer-native-review:
+        description: Skip duplicate review when the Codex GitHub app is reviewing or has reviewed the same head.
+        type: boolean
+        default: false
       review-bots:
         description: Also review PRs opened by bots such as Dependabot (needs the secret in Dependabot secrets too).
         type: boolean
@@ -75,10 +79,17 @@ jobs:
       eligible: ${{ steps.eligible.outputs.result }}
       final-message: ${{ steps.codex.outputs.final-message }}
     steps:
+      # Allow the GitHub app a short head start on a fresh event. Never wait on manual retries.
+      - name: Allow the Codex app to register its review
+        if: inputs.prefer-native-review && github.run_attempt == '1'
+        run: sleep 12
+
       # Reuse this guard before publishing. A ready PR can change during inference.
       - &eligibility
         name: Check current PR and previous reviews
         id: eligible
+        env:
+          PREFER_NATIVE: ${{ inputs.prefer-native-review }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -96,8 +107,32 @@ jobs:
             const posted = reviews.some(r => r.user?.login === 'github-actions[bot]' &&
               r.state === 'COMMENTED' && r.commit_id === pr.head.sha &&
               r.body?.startsWith('<!-- codex-pr-review -->'));
-            if (posted) core.info('This commit already has a Codex review.');
-            return !posted;
+            if (posted) {
+              core.info('This commit already has a Codex review.');
+              return false;
+            }
+            if (process.env.PREFER_NATIVE === 'true') {
+              // The connector status is a hint, never a required check. An unknown format,
+              // failed run or stale in-progress marker leaves the standalone review enabled.
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: event.number, per_page: 100,
+              });
+              for (const comment of comments) {
+                if (comment.user?.type !== 'Bot' || comment.user.login !== 'chatgpt-codex-connector[bot]') continue;
+                const marker = /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (.+) -->/;
+                const data = marker.exec(comment.body || '');
+                if (!data) continue;
+                let review;
+                try { review = JSON.parse(data[1])?.code_review; } catch { continue; }
+                if (review?.commit_sha !== pr.head.sha) continue;
+                const age = Date.now() - Date.parse(comment.updated_at);
+                if (review.status === 'completed' || (review.status === 'running' && age < 15 * 60 * 1000)) {
+                  core.notice(`Codex GitHub app: ${review.status} on this commit. Skipping duplicate review.`);
+                  return false;
+                }
+              }
+            }
+            return true;
             // --- end eligibility script ---
 
       # Check out the PR head (not the merge commit) so the line numbers Codex
