@@ -11,7 +11,7 @@ const posted = {
   user: author, state: 'COMMENTED', body: '<!-- codex-pr-review -->\nReview', commit_id: 'current',
 };
 
-async function eligible(changes = {}, reviews = [], comments = [], preferNative = false) {
+async function eligible(changes = {}, reviews = [], comments = [], preferNative = false, waitForNative = false) {
   const github = {
     rest: { issues: { listComments: "listComments" }, pulls: {
       get: async ({ pull_number }) => {
@@ -24,7 +24,7 @@ async function eligible(changes = {}, reviews = [], comments = [], preferNative 
       if (fn === 'listComments') {
         assert.equal(preferNative, true);
         assert.equal(args.issue_number, 7);
-        return comments;
+        return typeof comments === 'function' ? comments() : comments;
       }
       assert.equal(fn, 'listReviews');
       assert.equal(args.pull_number, 7);
@@ -33,7 +33,7 @@ async function eligible(changes = {}, reviews = [], comments = [], preferNative 
   };
   const context = { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: current } };
   const saved = process.env;
-  process.env = { ...saved, PREFER_NATIVE: String(preferNative) };
+  process.env = { ...saved, PREFER_NATIVE: String(preferNative), WAIT_FOR_NATIVE: String(waitForNative) };
   try {
     return await check(github, context, { info() {}, notice() {} });
   } finally {
@@ -75,4 +75,43 @@ test('native review takes precedence only when requested, on this commit and by 
     { ...summary('completed'), user: { type: 'User', login: 'other' } },
     { ...summary('completed'), body: '<!-- codex-review-state:v1 invalid -->' },
   ]) assert.equal(await eligible({}, [], [c], true), true);
+});
+
+function captureWaits(t) {
+  let waited = 0;
+  t.mock.method(globalThis, 'setTimeout', (resolve, ms) => {
+    waited += ms;
+    assert.ok(waited <= 180_000, 'waiting must be bounded');
+    resolve();
+  });
+  return () => waited;
+}
+
+test('a late native result avoids a second model call, even with no running marker', async t => {
+  const waited = captureWaits(t);
+  const comments = () => waited() >= 128_000 ? [summary('completed')] : [];
+  assert.equal(await eligible({}, [], comments, true, true), false);
+  assert.ok(waited() >= 128_000);
+});
+
+test('wait only for first attempts with no matching marker, then fall back', async t => {
+  const waited = captureWaits(t);
+  assert.equal(await eligible({}, [], [], true), true);
+  assert.equal(await eligible({}, [], [], false, true), true);
+  assert.equal(await eligible({}, [], [summary('running')], true, true), false);
+  assert.equal(await eligible({}, [], [summary('failed')], true, true), true);
+  assert.equal(waited(), 0);
+  assert.equal(await eligible({}, [], [summary('completed', 'old')], true, true), true);
+  assert.ok(waited() > 0);
+});
+
+test('stop waiting as soon as the PR becomes ineligible', async t => {
+  const waited = captureWaits(t);
+  const changes = {};
+  const comments = () => {
+    changes.draft = true;
+    return [];
+  };
+  assert.equal(await eligible(changes, [], comments, true, true), false);
+  assert.ok(waited() > 0 && waited() <= 15_000);
 });

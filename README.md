@@ -8,7 +8,7 @@
 
 ### 接入仓库
 
-个人账号没有账号级 secret，每个仓库都要单独配置，由 [`scripts/setup-repo.sh`](scripts/setup-repo.sh) 一条命令完成。
+个人账号没有账号级 secret，每个仓库都要单独配置，使用 [`scripts/setup-repo.sh`](scripts/setup-repo.sh) 配置并发起接入 PR。
 
 1. 一次性：把 secret 的值写进本机文件（不进任何仓库），每行 `名字=值`，只有 `OPENAI_API_KEY` 必填，其余见下一节：
 
@@ -32,9 +32,9 @@
    scripts/setup-repo.sh --all         # 所有未归档、非 fork 的仓库
    ```
 
-   每个仓库做三件事，已做过的跳过：启用不可变 OIDC subject；设置还没有的 secret；默认分支上没有 `.github/workflows/codex-pr-review.yml` 时，把 [`templates/codex-pr-review.yml`](templates/codex-pr-review.yml) 直接提交上去。可以重复运行，有了新仓库再跑一次 `--all` 即可。先加 `-n` 看会改什么；换了 key 用 `--rotate-secrets` 覆盖所有仓库里的旧值。
+   建议先加 `-n` 预览。脚本先检查默认分支和接入分支，再启用不可变 OIDC subject、补齐缺少的 secret。默认分支缺少工作流时，从默认分支创建 `ci/codex-pr-review`，提交 [调用模板](templates/codex-pr-review.yml) 并发起 PR。已有接入分支时跳过未完成的接入，先核实该分支和 PR，尤其是上次运行中断的情况。已接入时保留现有工作流，只有指定 `--rotate-secrets` 才会覆盖已有密钥。
 
-工作流只提交到默认分支。PR 平时合进别的分支（如 `dev`）时，要把它合到那个分支上，那里的 PR 才会触发审查。私有仓库的运行消耗账号的 Actions 分钟数。
+3. 检查 PR 的权限和 CI 后合并，删除接入分支。如果仓库已有官方应用审查，在 PR 中启用 `prefer-native-review`。日常 PR 合进其他长期分支（如 `dev`）时，另开 PR 同步调用文件。私有仓库的运行消耗账号的 Actions 分钟数。
 
 ### 改用 OpenAI 兼容网关（如 sub2api）
 
@@ -92,7 +92,7 @@ runner 以临时节点加入，不接受 tailnet DNS，任务结束后退出。�
 | `review-bots` | false | 也审查机器人 PR；Dependabot 触发的运行读的是 Dependabot secrets，还要在那里再配一份 key |
 | `extra-instructions` | 空 | 追加给本仓库的审查要求 |
 
-开启 `prefer-native-review` 后，首次运行会给应用 12 秒登记审查。只认 Codex 应用自身的 v1 摘要和同一提交的完整 SHA。应用已完成或最近 15 分钟内仍在运行时跳过重复审查。应用启动较晚、摘要格式改变或报错时，共享工作流仍可独立审查。应用接手后如果失败，可在失败状态写回后重跑原工作流。跳过只说明这次未调用共享模型，不代表审查通过。
+开启 `prefer-native-review` 后，首次运行立即检查官方应用的登记记录，找不到时逐步延长查询间隔，累计最多等待 160 秒。即使应用只在结束时写入结果，也能识别。每次查询都会核对 PR 是否仍可审查，手动重跑和发评论前不等待。只认 Codex 应用自身的 v1 摘要和同一提交的完整 SHA。应用已完成或最近 15 分钟内仍在运行时跳过重复审查。超过等待时间仍无结果、摘要格式改变或应用报错时，共享工作流仍可独立审查。共享模型调用限时 12 分钟，超时会明确失败。应用接手后如果失败，可在失败状态写回后重跑原工作流。跳过只说明这次未调用共享模型，不代表审查通过。
 
 更长期的规则建议写进仓库的 `AGENTS.md`，Codex 会自动读取。
 
