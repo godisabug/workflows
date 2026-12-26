@@ -31,11 +31,15 @@ const PATCH = [
   '\\ No newline at end of file',
 ].join('\n');
 
-async function run({ message, maxPriority = '2', rejectInline = false }) {
+async function run({ message, maxPriority = '2', rejectInline = false, updateAfter, files = [] }) {
   const calls = [];
   const github = {
     rest: {
       pulls: {
+        get: async () => ({ data: {
+          state: 'open', draft: false, labels: [], base: { ref: 'main' },
+          head: { sha: calls.length >= updateAfter ? 'new' : 'abcdef1234567890' },
+        } }),
         listFiles: 'listFiles',
         createReview: async (args) => {
           calls.push(args);
@@ -51,12 +55,14 @@ async function run({ message, maxPriority = '2', rejectInline = false }) {
     paginate: async (fn, args) => {
       assert.equal(fn, 'listFiles');
       assert.equal(args.pull_number, 7);
-      return [{ filename: 'src/a.js', patch: PATCH }, { filename: 'bin.png' }];
+      assert.ok(JSON.parse(message).findings.some(f => f.priority <= Number(maxPriority)),
+        'diff lookup is unnecessary for a review with no visible findings');
+      return [{ filename: 'src/a.js', patch: PATCH }, { filename: 'bin.png' }, ...files];
     },
   };
   const logs = { info: [], warning: [] };
   const core = { info: (m) => logs.info.push(m), warning: (m) => logs.warning.push(m) };
-  const context = { repo: { owner: 'o', repo: 'r' } };
+  const context = { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { base: { ref: 'main' } } } };
   const saved = { ...process.env };
   Object.assign(process.env, {
     CODEX_FINAL_MESSAGE: message, HEAD_SHA: 'abcdef1234567890', PR_NUMBER: '7', MAX_PRIORITY: maxPriority,
@@ -168,4 +174,23 @@ test('posts a single bounded comment per issue without pinging people or embeddi
   assert.equal(r.comments.length, 1);
   assert.doesNotMatch(r.body + r.comments[0].body, /@(?:team|person)|!\[/);
   assert.ok(r.comments[0].body.length <= 60000);
+});
+
+test('does not publish after the head moves during pagination or before the 422 fallback', async () => {
+  const message = msg([finding()]);
+  const moved = await run({ message, updateAfter: 0 });
+  assert.equal(moved.calls.length, 0);
+  const retried = await run({ message, rejectInline: true, updateAfter: 1 });
+  assert.equal(retried.calls.length, 1);
+});
+
+test('a real a/ or b/ directory takes precedence over diff prefixes and trailing blanks are not lines', async () => {
+  const files = [{ filename: 'a/src/a.js', patch: PATCH + '\n' }];
+  const { calls } = await run({ files, message: msg([
+    finding({ file: 'a/src/a.js' }),
+    finding({ file: 'a/src/a.js', start_line: 24, end_line: 24 }),
+    finding({ file: 'b/src/a.js' }),
+  ]) });
+  assert.deepEqual(calls[0].comments.map(c => c.path), ['a/src/a.js', 'src/a.js']);
+  assert.match(calls[0].body, /a\/src\/a.js:24/);
 });
