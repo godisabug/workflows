@@ -8,7 +8,7 @@
 
 ### 接入仓库
 
-个人账号没有账号级 secret，每个仓库都要单独配置，由 [`scripts/setup-repo.sh`](scripts/setup-repo.sh) 一条命令完成。
+个人账号没有账号级 secret，每个仓库都要单独配置，使用 [`scripts/setup-repo.sh`](scripts/setup-repo.sh) 配置并发起接入 PR。
 
 1. 一次性：把 secret 的值写进本机文件（不进任何仓库），每行 `名字=值`，只有 `OPENAI_API_KEY` 必填，其余见下一节：
 
@@ -32,9 +32,9 @@
    scripts/setup-repo.sh --all         # 所有未归档、非 fork 的仓库
    ```
 
-   每个仓库做三件事，已做过的跳过：启用不可变 OIDC subject；设置还没有的 secret；默认分支上没有 `.github/workflows/codex-pr-review.yml` 时，把 [`templates/codex-pr-review.yml`](templates/codex-pr-review.yml) 直接提交上去。可以重复运行，有了新仓库再跑一次 `--all` 即可。先加 `-n` 看会改什么；换了 key 用 `--rotate-secrets` 覆盖所有仓库里的旧值。
+   建议先加 `-n` 预览。脚本先检查默认分支和接入分支，再启用不可变 OIDC subject、补齐缺少的 secret。默认分支缺少工作流时，从默认分支创建 `ci/codex-pr-review`，提交 [调用模板](templates/codex-pr-review.yml) 并发起 PR。已有接入分支时跳过未完成的接入，先核实该分支和 PR，尤其是上次运行中断的情况。已接入时保留现有工作流，只有指定 `--rotate-secrets` 才会覆盖已有密钥。
 
-工作流只提交到默认分支。PR 平时合进别的分支（如 `dev`）时，要把它合到那个分支上，那里的 PR 才会触发审查。私有仓库的运行消耗账号的 Actions 分钟数。
+3. 检查 PR 的权限和 CI 后合并，删除接入分支。如果仓库已有官方应用审查，在 PR 中启用 `prefer-native-review`。日常 PR 合进其他长期分支（如 `dev`）时，另开 PR 同步调用文件。私有仓库的运行消耗账号的 Actions 分钟数。
 
 ### 改用 OpenAI 兼容网关（如 sub2api）
 

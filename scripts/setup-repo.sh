@@ -2,7 +2,7 @@
 # Sets up Codex PR review in repositories of $OWNER (default godisabug):
 #   1. turns on GitHub's immutable OIDC subject (matched by the Tailscale credential);
 #   2. sets the secrets from a local file, skipping ones the repository already has;
-#   3. commits templates/codex-pr-review.yml to the default branch if it is missing there.
+#   3. opens a PR for the caller template if it is missing from the default branch.
 # Every step is skipped when already done, so it is safe to rerun.
 set -euo pipefail
 
@@ -66,8 +66,8 @@ load_secrets() {
     line=${line%$'\r'}
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
     key=${line%%=*}
-    if [[ $line != *=* || " ${names[*]} " != *" $key "* ]]; then
-      echo "error: $secrets_file: unexpected line for '${key}'; expected NAME=value with NAME one of: ${names[*]}" >&2
+    if [[ $line != *=* || ! $key =~ ^[A-Z_]+$ || " ${names[*]} " != *" $key "* ]]; then
+      echo "error: $secrets_file: invalid entry; expected NAME=value with NAME one of: ${names[*]}" >&2
       exit 1
     fi
     printf -v "secret_$key" '%s' "${line#*=}"
@@ -80,7 +80,31 @@ load_secrets() {
 
 # errexit is off inside functions called from `if`/`||`, so failures return explicitly.
 setup_repo() {
-  local full=$owner/$1 immutable existing name value var branch
+  local full=$owner/$1 immutable existing name value var branch sha workflow pending info content
+  local setup_branch=ci/codex-pr-review
+  # An absent file is a null object. A failed lookup must never be treated as absence.
+  local query
+  query=$(cat <<'GRAPHQL'
+  query($owner: String!, $repo: String!, $ref: String!, $file: String!) {
+    repository(owner: $owner, name: $repo) {
+      defaultBranchRef { name target { oid } }
+      workflow: object(expression: $file) { oid }
+      setup: ref(qualifiedName: $ref) { name }
+    }
+  }
+GRAPHQL
+  ) || return
+  info=$(gh api graphql -f owner="$owner" -f repo="$1" -f ref="refs/heads/$setup_branch" \
+    -f file="HEAD:$workflow_path" -f query="$query" --jq '.data.repository | [.defaultBranchRef.name // "-", .defaultBranchRef.target.oid // "-", .workflow.oid // "-", .setup.name // "-"] | @tsv') || return
+  IFS=$'\t' read -r branch sha workflow pending <<<"$info"
+  if [[ -z $branch || $branch == - || ! $sha =~ ^[a-f0-9]{40}$ || -z $workflow || -z $pending ]]; then
+    echo "  error: no usable default branch" >&2
+    return 1
+  fi
+  if [[ $workflow == - && $pending != - ]]; then
+    echo "  skipped: $setup_branch already exists; inspect the branch and any pending PR first"
+    return 0
+  fi
 
   immutable=$(gh api "repos/$full/actions/oidc/customization/sub" --jq .use_immutable_subject) || return
   if [[ $immutable == true ]]; then
@@ -110,24 +134,29 @@ setup_repo() {
     fi
   done
 
-  branch=$(gh api "repos/$full" --jq .default_branch) || return
-  if gh api "repos/$full/contents/$workflow_path?ref=$branch" --silent 2>/dev/null; then
+  if [[ $workflow != - ]]; then
     echo "  workflow: already on $branch"
   elif $dry_run; then
-    echo "  workflow: would commit $workflow_path to $branch"
+    echo "  workflow: would open a PR from $setup_branch to $branch"
   else
+    content=$(base64 <"$template" | tr -d '\n') || return
+    gh api -X POST "repos/$full/git/refs" --silent \
+      -f ref="refs/heads/$setup_branch" -f sha="$sha" || return
     gh api -X PUT "repos/$full/contents/$workflow_path" --silent \
       -f message="ci: add Codex PR review" \
-      -f branch="$branch" \
-      -f content="$(base64 <"$template" | tr -d '\n')" || return
-    echo "  workflow: committed $workflow_path to $branch"
+      -f branch="$setup_branch" -f content="$content" || return
+    gh pr create --repo "$full" --base "$branch" --head "$setup_branch" \
+      --title "ci: add Codex PR review" \
+      --body "Review ready pull requests with the shared Codex workflow. Check repository permissions, review policy and CI before merging." || return
   fi
 }
 
 load_secrets
 if $all; then
-  mapfile -t repos < <(gh repo list "$owner" --source --no-archived --limit 1000 \
+  listed=$(gh repo list "$owner" --source --no-archived --limit 1000 \
     --json name --jq '.[].name | select(. != "workflows")')
+  [[ -n $listed ]] || exit 0
+  mapfile -t repos <<<"$listed"
 fi
 
 failed=()
