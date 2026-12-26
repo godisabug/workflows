@@ -70,7 +70,10 @@ jobs:
       (inputs.review-bots || github.event.pull_request.user.type != 'Bot') &&
       !contains(github.event.pull_request.labels.*.name, 'no-codex-review')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    env:
+      # Only the first review job waits. A rerun or the post job checks once.
+      WAIT_FOR_NATIVE: ${{ inputs.prefer-native-review && github.run_attempt == '1' }}
     permissions:
       contents: read
       pull-requests: read
@@ -79,11 +82,6 @@ jobs:
       eligible: ${{ steps.eligible.outputs.result }}
       final-message: ${{ steps.codex.outputs.final-message }}
     steps:
-      # Allow the GitHub app a short head start on a fresh event. Never wait on manual retries.
-      - name: Allow the Codex app to register its review
-        if: inputs.prefer-native-review && github.run_attempt == '1'
-        run: sleep 12
-
       # Reuse this guard before publishing. A ready PR can change during inference.
       - &eligibility
         name: Check current PR and previous reviews
@@ -96,42 +94,58 @@ jobs:
             // --- begin eligibility script (extracted by test/eligibility.test.mjs) ---
             const event = context.payload.pull_request;
             const params = { ...context.repo, pull_number: event.number };
-            const { data: pr } = await github.rest.pulls.get(params);
-            if (pr.state !== 'open' || pr.draft || pr.head.sha !== event.head.sha ||
-                pr.base.ref !== event.base.ref ||
-                pr.labels.some(label => label.name.toLowerCase() === 'no-codex-review')) {
-              core.notice('Skipping a stale, closed, draft or opted-out review. No verdict for the new head.');
-              return false;
-            }
-            const reviews = await github.paginate(github.rest.pulls.listReviews, { ...params, per_page: 100 });
-            const posted = reviews.some(r => r.user?.login === 'github-actions[bot]' &&
-              r.state === 'COMMENTED' && r.commit_id === pr.head.sha &&
-              r.body?.startsWith('<!-- codex-pr-review -->'));
-            if (posted) {
-              core.info('This commit already has a Codex review.');
-              return false;
-            }
-            if (process.env.PREFER_NATIVE === 'true') {
-              // The connector status is a hint, never a required check. An unknown format,
-              // failed run or stale in-progress marker leaves the standalone review enabled.
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                ...context.repo, issue_number: event.number, per_page: 100,
-              });
-              for (const comment of comments) {
-                if (comment.user?.type !== 'Bot' || comment.user.login !== 'chatgpt-codex-connector[bot]') continue;
-                const marker = /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (.+) -->/;
-                const data = marker.exec(comment.body || '');
-                if (!data) continue;
-                let review;
-                try { review = JSON.parse(data[1])?.code_review; } catch { continue; }
-                if (review?.commit_sha !== pr.head.sha) continue;
-                const age = Date.now() - Date.parse(comment.updated_at);
-                if (review.status === 'completed' || (review.status === 'running' && age < 15 * 60 * 1000)) {
-                  core.notice(`Codex GitHub app: ${review.status} on this commit. Skipping duplicate review.`);
-                  return false;
-                }
+            async function checkCurrentHead() {
+              const { data: pr } = await github.rest.pulls.get(params);
+              if (pr.state !== 'open' || pr.draft || pr.head.sha !== event.head.sha ||
+                  pr.base.ref !== event.base.ref ||
+                  pr.labels.some(label => label.name.toLowerCase() === 'no-codex-review')) {
+                core.notice('Skipping a stale, closed, draft or opted-out review. No verdict for the new head.');
+                return false;
               }
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { ...params, per_page: 100 });
+              const posted = reviews.some(r => r.user?.login === 'github-actions[bot]' &&
+                r.state === 'COMMENTED' && r.commit_id === pr.head.sha &&
+                r.body?.startsWith('<!-- codex-pr-review -->'));
+              if (posted) {
+                core.info('This commit already has a Codex review.');
+                return false;
+              }
+              if (process.env.PREFER_NATIVE === 'true') {
+                // The connector status is a hint, never a required check. An unknown format,
+                // failed run or stale in-progress marker leaves the standalone review enabled.
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  ...context.repo, issue_number: event.number, per_page: 100,
+                });
+                let matched = false;
+                for (const comment of comments) {
+                  if (comment.user?.type !== 'Bot' || comment.user.login !== 'chatgpt-codex-connector[bot]') continue;
+                  const marker = /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (.+) -->/;
+                  const data = marker.exec(comment.body || '');
+                  if (!data) continue;
+                  let review;
+                  try { review = JSON.parse(data[1])?.code_review; } catch { continue; }
+                  if (review?.commit_sha !== pr.head.sha) continue;
+                  matched = true;
+                  const age = Date.now() - Date.parse(comment.updated_at);
+                  if (review.status === 'completed' || (review.status === 'running' && age < 15 * 60 * 1000)) {
+                    core.notice(`Codex GitHub app: ${review.status} on this commit. Skipping duplicate review.`);
+                    return false;
+                  }
+                }
+                // No marker yet. Some reviews have only a completed marker.
+                if (!matched) return null;
+              }
+              return true;
             }
+
+            const wait = process.env.WAIT_FOR_NATIVE === 'true';
+            const delays = wait ? [0, 10, 15, 30, 45, 60] : [0];
+            for (const seconds of delays) {
+              if (seconds) await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+              const result = await checkCurrentHead();
+              if (result !== null) return result;
+            }
+            core.info('No matching app review found. Using the standalone reviewer.');
             return true;
             // --- end eligibility script ---
 
@@ -205,6 +219,7 @@ jobs:
       # Must stay the last step: drop-sudo is irreversible for the job.
       - name: Run Codex
         id: codex
+        timeout-minutes: 12
         if: steps.eligible.outputs.result == 'true'
         uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
