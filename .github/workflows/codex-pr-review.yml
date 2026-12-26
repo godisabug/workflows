@@ -89,7 +89,7 @@ jobs:
             if (pr.state !== 'open' || pr.draft || pr.head.sha !== event.head.sha ||
                 pr.base.ref !== event.base.ref ||
                 pr.labels.some(label => label.name.toLowerCase() === 'no-codex-review')) {
-              core.info('Skipping a stale, closed, draft or opted-out review.');
+              core.notice('Skipping a stale, closed, draft or opted-out review. No verdict for the new head.');
               return false;
             }
             const reviews = await github.paginate(github.rest.pulls.listReviews, { ...params, per_page: 100 });
@@ -299,7 +299,7 @@ jobs:
             }
 
             function validFinding(f) {
-              return f && [0, 1, 2, 3].includes(f.priority) &&
+              return f && Object.keys(f).length === 6 && [0, 1, 2, 3].includes(f.priority) &&
                 [f.file, f.title, f.body].every(s => typeof s === 'string' && s.trim()) &&
                 Number.isSafeInteger(f.start_line) && Number.isSafeInteger(f.end_line) &&
                 f.start_line > 0 && f.end_line >= f.start_line;
@@ -309,9 +309,10 @@ jobs:
               const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
               let v;
               try { v = JSON.parse(t); } catch { /* Never log or post raw model output. */ }
-              if (!v || !['correct', 'incorrect'].includes(v.verdict) ||
+              if (!v || Object.keys(v).length !== 3 ||
                   typeof v.summary !== 'string' || !v.summary.trim() ||
-                  !Array.isArray(v.findings) || !v.findings.every(validFinding)) {
+                  !Array.isArray(v.findings) || !v.findings.every(validFinding) ||
+                  v.verdict !== (v.findings.some(f => f.priority <= 1) ? 'incorrect' : 'correct')) {
                 throw new Error('Invalid Codex review result. No review was published.');
               }
               return v;
@@ -352,17 +353,26 @@ jobs:
               return s && e && s !== e ? `${f.file}:${s}-${e}` : `${f.file}:${e || s || '?'}`;
             }
 
-            function clip(s) {
-              return s.length > BODY_LIMIT ? s.slice(0, BODY_LIMIT - 20) + '\n\n…（已截断）' : s;
+            function clip(s, limit = BODY_LIMIT) {
+              return s.length > limit ? s.slice(0, limit - 20) + '\n\n…（已截断）' : s;
             }
 
             const review = parseReview(raw);
             const shortSha = (headSha || '').slice(0, 7);
             const footer = `<sub>Codex · commit ${shortSha} · 列出 P0–P${maxPriority}</sub>`;
 
+            const needsDiff = review.findings.some(f => f.priority <= maxPriority);
+            const files = needsDiff ? await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: pullNumber, per_page: 100,
+            }) : [];
+            const diffLines = new Map(files.map(f => [f.filename, rightSideLines(f.patch)]));
+
             const unique = new Map();
             for (const f of review.findings) {
-              const file = normPath(f.file);
+              // Only strip a git diff prefix when it resolves to an actual changed path.
+              const literal = normPath(f.file);
+              const stripped = literal.replace(/^[ab]\//, '');
+              const file = !diffLines.has(literal) && diffLines.has(stripped) ? stripped : literal;
               const key = JSON.stringify([file, f.end_line, f.title.trim()]);
               if (!unique.has(key) || unique.get(key).priority > f.priority) {
                 unique.set(key, { ...f, file });
@@ -372,21 +382,14 @@ jobs:
             const shown = all.filter(f => f.priority <= maxPriority);
             const hiddenCount = all.length - shown.length;
 
-            const files = shown.length ? await github.paginate(github.rest.pulls.listFiles, {
-              owner, repo, pull_number: pullNumber, per_page: 100,
-            }) : [];
-            const diffLines = new Map(files.map(f => [f.filename, rightSideLines(f.patch)]));
-
             const inline = [];
             const general = [];
             for (const f of shown) {
-              // Only strip a git diff prefix if the literal path is absent.
-              const path = diffLines.has(f.file) ? f.file : f.file.replace(/^[ab]\//, '');
-              const lines = diffLines.get(path);
+              const lines = diffLines.get(f.file);
               const end = Number(f.end_line) || Number(f.start_line);
               const start = Number(f.start_line) || end;
               if (!lines || !lines.has(end)) { general.push(f); continue; }
-              const comment = { path, line: end, side: 'RIGHT', body: clip(`**${label(f)}**\n\n${safe(f.body)}`) };
+              const comment = { path: f.file, line: end, side: 'RIGHT', body: clip(`**${label(f)}**\n\n${safe(f.body)}`) };
               if (start < end && lines.has(start) && lines.get(start) === lines.get(end)) {
                 comment.start_line = start;
                 comment.start_side = 'RIGHT';
@@ -397,15 +400,20 @@ jobs:
             function buildBody(generalFindings) {
               const parts = [MARKER];
               parts.push(all.length === 0 ? '### Codex 审查：未发现问题' :
-                shown.length ? `### Codex 审查：${shown.length} 个问题` : '### Codex 审查：仅有低优先级建议');
-              parts.push(safe(review.summary.trim()));
+                shown.length ? `### Codex 审查：${shown.length} 个问题` : '### Codex 审查：问题均在显示范围外');
+              parts.push(clip(safe(review.summary.trim()), 2000));
+              if (hiddenCount > 0) {
+                const counts = [1, 2, 3].filter(p => p > maxPriority)
+                  .map(p => [p, all.filter(f => f.priority === p).length])
+                  .filter(([, n]) => n).map(([p, n]) => `P${p} × ${n}`);
+                parts.push(`<sub>按优先级筛选后未列出 ${counts.join('、')}。</sub>`);
+              }
               if (generalFindings.length > 0) {
                 const heading = generalFindings.length === shown.length ? '#### 问题' : '#### 无法定位到 diff 行的问题';
                 parts.push(heading + '\n\n' + generalFindings
                   .map(f => `- **${label(f)}** — \`${safe(location(f))}\`\n\n  ${safe(f.body.trim()).replace(/\n/g, '\n  ')}`)
                   .join('\n\n'));
               }
-              if (hiddenCount > 0) parts.push(`<sub>另有 ${hiddenCount} 个低优先级建议未列出。</sub>`);
               return clip(parts.join('\n\n')) + '\n\n' + footer;
             }
 
@@ -415,7 +423,7 @@ jobs:
               if (pr.head.sha === headSha && pr.base.ref === context.payload.pull_request.base.ref &&
                   pr.state === 'open' && !pr.draft &&
                   !pr.labels.some(label => label.name.toLowerCase() === 'no-codex-review')) return true;
-              core.info('PR changed while preparing the review. No review was published.');
+              core.notice('PR changed while preparing the review. No review was published.');
               return false;
             }
 

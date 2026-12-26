@@ -2,21 +2,9 @@
 // Octokit. Usage: node --test test/*.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import path from 'node:path';
+import { staleStates, workflowScript } from './workflow-script.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const workflow = readFileSync(path.join(root, '.github/workflows/codex-pr-review.yml'), 'utf8');
-
-// The script is a YAML block scalar between two marker comments; strip its indent.
-const block = /^( *)\/\/ --- begin post-review script.*\n([\s\S]*?)^ *\/\/ --- end post-review script ---$/m.exec(workflow);
-assert.ok(block, 'post-review script markers not found in workflow');
-const indent = block[1].length;
-const script = block[2].split('\n').map((l) => l.slice(indent)).join('\n');
-
-const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-
+const post = workflowScript('post-review');
 const PATCH = [
   '@@ -1,3 +1,4 @@',
   ' line1',
@@ -31,14 +19,14 @@ const PATCH = [
   '\\ No newline at end of file',
 ].join('\n');
 
-async function run({ message, maxPriority = '2', rejectInline = false, updateAfter, files = [] }) {
+async function run({ message, maxPriority = '2', rejectInline = false, updateAfter, files = [], changes = {} }) {
   const calls = [];
   const github = {
     rest: {
       pulls: {
         get: async () => ({ data: {
           state: 'open', draft: false, labels: [], base: { ref: 'main' },
-          head: { sha: calls.length >= updateAfter ? 'new' : 'abcdef1234567890' },
+          head: { sha: calls.length >= updateAfter ? 'new' : 'abcdef1234567890' }, ...changes,
         } }),
         listFiles: 'listFiles',
         createReview: async (args) => {
@@ -61,14 +49,14 @@ async function run({ message, maxPriority = '2', rejectInline = false, updateAft
     },
   };
   const logs = { info: [], warning: [] };
-  const core = { info: (m) => logs.info.push(m), warning: (m) => logs.warning.push(m) };
+  const core = { notice() {}, info: (m) => logs.info.push(m), warning: (m) => logs.warning.push(m) };
   const context = { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { base: { ref: 'main' } } } };
   const saved = { ...process.env };
   Object.assign(process.env, {
     CODEX_FINAL_MESSAGE: message, HEAD_SHA: 'abcdef1234567890', PR_NUMBER: '7', MAX_PRIORITY: maxPriority,
   });
   try {
-    await new AsyncFunction('github', 'context', 'core', script)(github, context, core);
+    await post(github, context, core);
   } finally {
     process.env = saved;
   }
@@ -76,7 +64,9 @@ async function run({ message, maxPriority = '2', rejectInline = false, updateAft
 }
 
 const finding = (o) => ({ priority: 1, title: 't', body: 'b', file: 'src/a.js', start_line: 2, end_line: 2, ...o });
-const msg = (findings, extra = {}) => JSON.stringify({ summary: 'S', verdict: 'incorrect', findings, ...extra });
+const msg = (findings, extra = {}) => JSON.stringify({
+  summary: 'S', verdict: findings.some(f => f?.priority < 2) ? 'incorrect' : 'correct', findings, ...extra,
+});
 
 test('places in-diff findings inline, others in the body', async () => {
   const { calls } = await run({ message: msg([
@@ -118,7 +108,7 @@ test('filters by max priority and sorts by priority', async () => {
   ]) });
   assert.deepEqual(calls[0].comments.map(c => c.body.split('\n')[0]), ['**[P0] p0**', '**[P1] p1**']);
   assert.match(calls[0].body, /2 个问题/);
-  assert.match(calls[0].body, /另有 2 个低优先级建议未列出/);
+  assert.match(calls[0].body, /P2 × 1、P3 × 1/);
   assert.match(calls[0].body, /列出 P0–P1/);
 });
 
@@ -139,7 +129,9 @@ test('falls back to body-only review when GitHub rejects inline comments', async
 
 test('missing, malformed or incomplete results fail without publishing model output', async () => {
   for (const message of ['', 'provider diagnostic', '{}', msg([null]), msg([finding({ priority: 'bogus' })]),
-    msg([finding({ title: '' })]), msg([finding({ start_line: 0 })]), msg([], { summary: null })]) {
+    msg([finding({ title: '' })]), msg([finding({ start_line: 0 })]), msg([], { summary: null }),
+    msg([], { verdict: 'incorrect' }), msg([finding()], { verdict: 'correct' }),
+    msg([], { untrusted: 'text' }), msg([finding({ extra: 'text' })])]) {
     await assert.rejects(run({ message }), /^Error: Invalid Codex review result/);
   }
 });
@@ -158,7 +150,7 @@ test('truncates oversized bodies', async () => {
 test('distinguishes withheld findings from a clean review and avoids loading empty diffs', async () => {
   const { calls } = await run({ message: msg([finding({ priority: 3 })], { verdict: 'correct' }) });
   assert.doesNotMatch(calls[0].body, /未发现问题/);
-  assert.match(calls[0].body, /1 个低优先级/);
+  assert.match(calls[0].body, /P3 × 1/);
 });
 
 test('rejects bad priority settings without publishing', async () => {
@@ -178,8 +170,10 @@ test('posts a single bounded comment per issue without pinging people or embeddi
 
 test('does not publish after the head moves during pagination or before the 422 fallback', async () => {
   const message = msg([finding()]);
-  const moved = await run({ message, updateAfter: 0 });
-  assert.equal(moved.calls.length, 0);
+  for (const changes of staleStates) {
+    const moved = await run({ message, changes });
+    assert.equal(moved.calls.length, 0);
+  }
   const retried = await run({ message, rejectInline: true, updateAfter: 1 });
   assert.equal(retried.calls.length, 1);
 });
@@ -190,7 +184,22 @@ test('a real a/ or b/ directory takes precedence over diff prefixes and trailing
     finding({ file: 'a/src/a.js' }),
     finding({ file: 'a/src/a.js', start_line: 24, end_line: 24 }),
     finding({ file: 'b/src/a.js' }),
+    finding({ file: 'src/a.js' }),
   ]) });
   assert.deepEqual(calls[0].comments.map(c => c.path), ['a/src/a.js', 'src/a.js']);
   assert.match(calls[0].body, /a\/src\/a.js:24/);
+});
+
+test('a filtered P1 is not described as a minor suggestion', async () => {
+  const { calls } = await run({ message: msg([finding()]), maxPriority: '0' });
+  assert.match(calls[0].body, /P1 × 1/);
+  assert.doesNotMatch(calls[0].body, /低优先级|未发现问题/);
+});
+
+test('an oversized summary cannot displace a serious finding or the commit footer', async () => {
+  const { calls } = await run({
+    message: msg([finding({ title: 'critical', priority: 0, file: 'out.js' })], { summary: 'x'.repeat(70000) }),
+  });
+  assert.match(calls[0].body, /\[P0\] critical/);
+  assert.match(calls[0].body, /commit abcdef1/);
 });

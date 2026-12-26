@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { staleStates, workflowScript } from './workflow-script.mjs';
 
-const workflow = readFileSync(new URL('../.github/workflows/codex-pr-review.yml', import.meta.url), 'utf8');
-const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+const check = workflowScript('eligibility');
 const author = { login: 'github-actions[bot]' };
 const current = {
   number: 7, state: 'open', draft: false, head: { sha: 'current' }, base: { ref: 'main' }, labels: [],
@@ -13,9 +12,6 @@ const posted = {
 };
 
 async function eligible(changes = {}, reviews = []) {
-  const block = /^( *)\/\/ --- begin eligibility.*\n([\s\S]*?)^ *\/\/ --- end eligibility/m.exec(workflow);
-  assert.ok(block, 'missing eligibility guard');
-  const script = block[2].split('\n').map(line => line.slice(block[1].length)).join('\n');
   const github = {
     rest: { pulls: {
       get: async ({ pull_number }) => {
@@ -31,12 +27,11 @@ async function eligible(changes = {}, reviews = []) {
     },
   };
   const context = { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: current } };
-  return new AsyncFunction('github', 'context', 'core', script)(github, context, { info() {} });
+  return check(github, context, { info() {}, notice() {} });
 }
 
 test('skips superseded, retargeted, closed, draft or opted-out reviews', async () => {
-  for (const change of [{ head: { sha: 'next' } }, { base: { ref: 'dev' } }, { state: 'closed' },
-    { draft: true }, { labels: [{ name: 'No-Codex-Review' }] }]) {
+  for (const change of staleStates) {
     assert.equal(await eligible(change), false);
   }
 });
