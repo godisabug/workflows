@@ -5,28 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+# Only a fresh PR update may supersede an earlier one. Isolate manual reruns.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+    && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # actionlint's bundled metadata for openai/codex-action@v1 predates the
-      # permission-profile input (added in codex-action v1.10).
-      - name: Lint workflows
-        uses: docker://rhysd/actionlint:1.7.12
+      - uses: ./lint-workflows
         with:
-          args: >-
-            -color
-            -ignore=permission-profile
-            .github/workflows/codex-pr-review.yml
-            .github/workflows/ci.yml
-            templates/codex-pr-review.yml
+          template: templates/codex-pr-review.yml
       - name: Lint setup script
         run: shellcheck scripts/*.sh
-      - name: Test post-review script
+      - name: Test review handling
         run: node --test test/*.test.mjs
