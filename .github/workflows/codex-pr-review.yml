@@ -175,6 +175,7 @@ jobs:
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           responses-api-endpoint: ${{ secrets.RESPONSES_API_ENDPOINT }}
+          codex-version: "0.180.0" # CLI and Responses API proxy
           model: ${{ inputs.model }}
           effort: ${{ inputs.effort }}
           permission-profile: ":read-only"
