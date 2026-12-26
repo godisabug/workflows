@@ -218,7 +218,7 @@ jobs:
   post:
     name: Post review
     needs: review
-    if: needs.review.result == 'success' && needs.review.outputs.final-message != ''
+    if: needs.review.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -235,20 +235,33 @@ jobs:
           script: |
             // --- begin post-review script (extracted by test/post-review.test.mjs) ---
             const MARKER = '<!-- codex-pr-review -->';
-            const BODY_LIMIT = 60000;
+            const BODY_LIMIT = 59000;
             const raw = process.env.CODEX_FINAL_MESSAGE || '';
             const headSha = process.env.HEAD_SHA;
             const pullNumber = Number(process.env.PR_NUMBER);
             const maxPriority = Number(process.env.MAX_PRIORITY || 2);
             const { owner, repo } = context.repo;
+            if (![0, 1, 2, 3].includes(maxPriority)) {
+              throw new Error('max-priority must be an integer from 0 to 3.');
+            }
+
+            function validFinding(f) {
+              return f && [0, 1, 2, 3].includes(f.priority) &&
+                [f.file, f.title, f.body].every(s => typeof s === 'string' && s.trim()) &&
+                Number.isSafeInteger(f.start_line) && Number.isSafeInteger(f.end_line) &&
+                f.start_line > 0 && f.end_line >= f.start_line;
+            }
 
             function parseReview(text) {
               const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-              try {
-                const v = JSON.parse(t);
-                if (v && typeof v === 'object' && Array.isArray(v.findings)) return v;
-              } catch (e) {}
-              return null;
+              let v;
+              try { v = JSON.parse(t); } catch { /* Never log or post raw model output. */ }
+              if (!v || !['correct', 'incorrect'].includes(v.verdict) ||
+                  typeof v.summary !== 'string' || !v.summary.trim() ||
+                  !Array.isArray(v.findings) || !v.findings.every(validFinding)) {
+                throw new Error('Invalid Codex review result. No review was published.');
+              }
+              return v;
             }
 
             // Map each right-side (head) line that appears in the patch to its hunk index.
@@ -260,7 +273,7 @@ jobs:
               for (const l of patch.split('\n')) {
                 const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
                 if (m) { next = Number(m[1]); hunk += 1; continue; }
-                if (hunk < 0 || l.startsWith('-') || l.startsWith('\\')) continue;
+                if (hunk < 0 || !/^[+ ]/.test(l)) continue;
                 lines.set(next, hunk);
                 next += 1;
               }
@@ -268,11 +281,17 @@ jobs:
             }
 
             function normPath(p) {
-              return String(p || '').trim().replace(/^\.\//, '').replace(/^[ab]\//, '');
+              return p.trim().replace(/^\.\//, '');
+            }
+
+            // Treat model output as untrusted Markdown, including text copied from the PR.
+            function safe(text) {
+              return text.replace(/@(?=[a-z0-9])/gi, '@\u200b')
+                .replace(/!\[/g, '!\u200b[').replace(/</g, '&lt;');
             }
 
             function label(f) {
-              return `[P${f.priority}] ${String(f.title || '').trim()}`;
+              return `[P${f.priority}] ${safe(f.title.trim())}`;
             }
 
             function location(f) {
@@ -281,41 +300,40 @@ jobs:
             }
 
             function clip(s) {
-              return s.length > BODY_LIMIT ? s.slice(0, BODY_LIMIT) + '\n\n…（已截断）' : s;
+              return s.length > BODY_LIMIT ? s.slice(0, BODY_LIMIT - 20) + '\n\n…（已截断）' : s;
             }
 
             const review = parseReview(raw);
             const shortSha = (headSha || '').slice(0, 7);
             const footer = `<sub>Codex · commit ${shortSha} · 列出 P0–P${maxPriority}</sub>`;
 
-            if (!review) {
-              core.warning('Codex output is not the expected JSON; posting it as plain text.');
-              await github.rest.pulls.createReview({
-                owner, repo, pull_number: pullNumber, commit_id: headSha, event: 'COMMENT',
-                body: clip(`${MARKER}\n### Codex 审查\n\n${raw}\n\n${footer}`),
-              });
-              return;
+            const unique = new Map();
+            for (const f of review.findings) {
+              const file = normPath(f.file);
+              const key = JSON.stringify([file, f.end_line, f.title.trim()]);
+              if (!unique.has(key) || unique.get(key).priority > f.priority) {
+                unique.set(key, { ...f, file });
+              }
             }
-
-            const all = review.findings
-              .map(f => ({ ...f, file: normPath(f.file), priority: Number(f.priority) }))
-              .sort((a, b) => a.priority - b.priority);
+            const all = [...unique.values()].sort((a, b) => a.priority - b.priority);
             const shown = all.filter(f => f.priority <= maxPriority);
             const hiddenCount = all.length - shown.length;
 
-            const files = await github.paginate(github.rest.pulls.listFiles, {
+            const files = shown.length ? await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number: pullNumber, per_page: 100,
-            });
+            }) : [];
             const diffLines = new Map(files.map(f => [f.filename, rightSideLines(f.patch)]));
 
             const inline = [];
             const general = [];
             for (const f of shown) {
-              const lines = diffLines.get(f.file);
+              // Only strip a git diff prefix if the literal path is absent.
+              const path = diffLines.has(f.file) ? f.file : f.file.replace(/^[ab]\//, '');
+              const lines = diffLines.get(path);
               const end = Number(f.end_line) || Number(f.start_line);
               const start = Number(f.start_line) || end;
               if (!lines || !lines.has(end)) { general.push(f); continue; }
-              const comment = { path: f.file, line: end, side: 'RIGHT', body: `**${label(f)}**\n\n${f.body}` };
+              const comment = { path, line: end, side: 'RIGHT', body: clip(`**${label(f)}**\n\n${safe(f.body)}`) };
               if (start < end && lines.has(start) && lines.get(start) === lines.get(end)) {
                 comment.start_line = start;
                 comment.start_side = 'RIGHT';
@@ -325,17 +343,17 @@ jobs:
 
             function buildBody(generalFindings) {
               const parts = [MARKER];
-              parts.push(shown.length === 0 ? '### Codex 审查：未发现问题' : `### Codex 审查：${shown.length} 个问题`);
-              if (review.summary) parts.push(String(review.summary).trim());
+              parts.push(all.length === 0 ? '### Codex 审查：未发现问题' :
+                shown.length ? `### Codex 审查：${shown.length} 个问题` : '### Codex 审查：仅有低优先级建议');
+              parts.push(safe(review.summary.trim()));
               if (generalFindings.length > 0) {
                 const heading = generalFindings.length === shown.length ? '#### 问题' : '#### 无法定位到 diff 行的问题';
                 parts.push(heading + '\n\n' + generalFindings
-                  .map(f => `- **${label(f)}** — \`${location(f)}\`\n\n  ${String(f.body || '').trim().replace(/\n/g, '\n  ')}`)
+                  .map(f => `- **${label(f)}** — \`${safe(location(f))}\`\n\n  ${safe(f.body.trim()).replace(/\n/g, '\n  ')}`)
                   .join('\n\n'));
               }
               if (hiddenCount > 0) parts.push(`<sub>另有 ${hiddenCount} 个低优先级建议未列出。</sub>`);
-              parts.push(footer);
-              return clip(parts.join('\n\n'));
+              return clip(parts.join('\n\n')) + '\n\n' + footer;
             }
 
             try {
@@ -346,7 +364,7 @@ jobs:
               core.info(`Posted review: ${inline.length} inline, ${general.length} in body, ${hiddenCount} hidden.`);
             } catch (err) {
               if (err.status !== 422 || inline.length === 0) throw err;
-              core.warning(`Inline comments rejected (${err.message}); posting all findings in the review body.`);
+              core.warning('GitHub rejected inline comments. Posting findings in the review body.');
               await github.rest.pulls.createReview({
                 owner, repo, pull_number: pullNumber, commit_id: headSha, event: 'COMMENT',
                 body: buildBody(shown),

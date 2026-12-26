@@ -131,11 +131,11 @@ test('falls back to body-only review when GitHub rejects inline comments', async
   assert.equal(logs.warning.length, 1);
 });
 
-test('non-JSON output is posted as plain text', async () => {
-  const { calls, logs } = await run({ message: 'Codex said something unstructured' });
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].body, /Codex said something unstructured/);
-  assert.equal(logs.warning.length, 1);
+test('missing, malformed or incomplete results fail without publishing model output', async () => {
+  for (const message of ['', 'provider diagnostic', '{}', msg([null]), msg([finding({ priority: 'bogus' })]),
+    msg([finding({ title: '' })]), msg([finding({ start_line: 0 })]), msg([], { summary: null })]) {
+    await assert.rejects(run({ message }), /^Error: Invalid Codex review result/);
+  }
 });
 
 test('accepts JSON wrapped in a code fence', async () => {
@@ -147,4 +147,25 @@ test('truncates oversized bodies', async () => {
   const { calls } = await run({ message: msg([finding({ body: 'x'.repeat(70000), start_line: 99, end_line: 99 })]) });
   assert.ok(calls[0].body.length <= 60000 + 20);
   assert.match(calls[0].body, /已截断/);
+});
+
+test('distinguishes withheld findings from a clean review and avoids loading empty diffs', async () => {
+  const { calls } = await run({ message: msg([finding({ priority: 3 })], { verdict: 'correct' }) });
+  assert.doesNotMatch(calls[0].body, /未发现问题/);
+  assert.match(calls[0].body, /1 个低优先级/);
+});
+
+test('rejects bad priority settings without publishing', async () => {
+  for (const maxPriority of ['-1', '2.5', '4', 'no']) {
+    await assert.rejects(run({ message: msg([]), maxPriority }), /max-priority/);
+  }
+});
+
+test('posts a single bounded comment per issue without pinging people or embedding images', async () => {
+  const duplicate = finding({ title: 'Fix @person', body: '![secret](https://example.invalid/p) ' + 'x'.repeat(70000) });
+  const { calls } = await run({ message: msg([duplicate, duplicate], { summary: '@team/review' }) });
+  const [r] = calls;
+  assert.equal(r.comments.length, 1);
+  assert.doesNotMatch(r.body + r.comments[0].body, /@(?:team|person)|!\[/);
+  assert.ok(r.comments[0].body.length <= 60000);
 });
