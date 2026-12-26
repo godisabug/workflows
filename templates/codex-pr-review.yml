@@ -1,10 +1,10 @@
-# Codex reviews each PR; see https://github.com/godisabug/workflows#codex-pr-审查
+# Review ready PRs once, keep CI on every update; see https://github.com/godisabug/workflows#codex-pr-审查
 # Installed by scripts/setup-repo.sh in that repository, which also sets the secrets.
 name: Codex PR review
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -24,5 +24,6 @@ jobs:
     #   model: gpt-6.2-sol   # default
     #   effort: high         # default
     #   max-priority: 2
+    #   prefer-native-review: true  # if the Codex app already auto-reviews PRs
     #   extra-instructions: |
     #     Parsers must never panic on malformed input files.
